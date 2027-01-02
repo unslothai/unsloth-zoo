@@ -73,8 +73,13 @@ def _teacher_chunk_rows(w, args):
     return max(1, min(args.mtp_chunk_size, losses.LOGITS_BUDGET_BYTES // (w.shape[0] * w.element_size())))
 
 
+def _need_teacher_ids(args, collect_stats):
+    # Distillation uses the teacher distribution. Argmax labels only affect accuracy there.
+    return args.mtp_label_source == "teacher" and (collect_stats or args.mtp_loss_type == "ce")
+
+
 def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_labels, args, normalizer = None,
-                    head_hidden = None, teacher_chunks = None):
+                    head_hidden = None, teacher_chunks = None, collect_stats = True):
     """normalizer counts supervised tokens in the whole accumulated batch, not the microbatch."""
     steps = head(
         final_hidden if head_hidden is None else head_hidden,
@@ -88,7 +93,7 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
     target_lm_head_weight = effective_lm_head_weight(parts["lm_head"])
     supervised = data_labels != -100
     teacher_ids_all = None
-    if args.mtp_label_source == "teacher":
+    if _need_teacher_ids(args, collect_stats):
         # One [rows, V] projection shared by all depths; same logits budget as chunked_lm_loss.
         w = target_lm_head_weight
         rows = _teacher_chunk_rows(w, args)
@@ -126,13 +131,15 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
             lm_head_weight,
             labels.reshape(-1),
             loss_type = args.mtp_loss_type,
+            count_correct = collect_stats,
             teacher_hidden = teacher_hidden,
             teacher_lm_head_weight = None if lm_head_weight is target_lm_head_weight else target_lm_head_weight,
             chunk_size = args.mtp_chunk_size,
         )
         n = max(int(n_tokens), 1)
         total = total + weight * loss_sum / (n if normalizer is None else normalizer)
-        stats.append((float(loss_sum.detach()) / n, int(n_tokens), int(n_correct)))
+        if collect_stats:
+            stats.append((float(loss_sum.detach()) / n, int(n_tokens), int(n_correct)))
     return total, stats
 
 
@@ -182,9 +189,10 @@ class UnslothMTPTrainer(Trainer):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
         data_labels = inputs.get("labels", input_ids)
+        collect_stats = model.training
         teacher_chunks = None
         left_pad = (attention_mask[:, 0] == 0).any() if attention_mask is not None else False
-        if (self.args.mtp_label_source == "teacher" and attention_mask is not None
+        if (_need_teacher_ids(self.args, collect_stats) and attention_mask is not None
                 and data_labels.shape == input_ids.shape and data_labels.device == attention_mask.device):
             w = getattr(self.target_parts["lm_head"], "weight", None)
             if type(w) in (torch.Tensor, torch.nn.Parameter) and data_labels.numel() > (rows := _teacher_chunk_rows(w, self.args)):
@@ -209,8 +217,9 @@ class UnslothMTPTrainer(Trainer):
         loss, stats = mtp_step_losses(
             model, self.target_parts, final_hidden, input_ids, attention_mask, data_labels, self.args,
             normalizer = normalizer, head_hidden = head_hidden, teacher_chunks = teacher_chunks,
+            collect_stats = collect_stats,
         )
-        if model.training:
+        if collect_stats:
             self._mtp_log.append(stats)
         loss = loss * token_average_scale(self, num_items_in_batch)
         return (loss, None) if return_outputs else loss
