@@ -5665,6 +5665,39 @@ def test_qwen4_submits_only_cache_until_the_last_prompt_piece(qwen4, monkeypatch
     assert len(submitted) == 3 and all(isinstance(state[0], mx.array) for state in submitted)
 
 
+def test_load_warms_every_replay_length_of_a_qwen4_head(qwen4, monkeypatch):
+    from mlx import nn
+    from mlx_vlm.speculative.drafters import qwen4_exp_mtp
+    from unsloth_zoo.mlx import generate, inference, speculative as S
+    model, ids = qwen4
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig(text_config = model.language_model.args))
+    head.set_dtype(mx.bfloat16)
+    nn.quantize(head, group_size = 64, bits = 8, class_predicate = lambda path, m: hasattr(m, "to_quantized") and not path.endswith("mlp.gate"))
+    monkeypatch.setattr(model, "_unsloth_speculates", False, raising = False)
+    monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
+    [monkeypatch.setattr(inference, verdicts, {}) for verdicts in ("_QWEN4_PREFILL_VERDICTS", "_NAX_QMM_VERIFIED")]
+    drafter, indexer, checked = S._head_drafter(head, model), head.layers[0].self_attn.indexer, []
+    widths, verify = [], S.SpeculativeEngine._verify
+    monkeypatch.setattr(S.SpeculativeEngine, "_verify", lambda self, tokens: widths.append(tokens.shape[1]) or verify(self, tokens))
+    S.warm_speculative_rounds(model)
+    assert widths == list(range(2, 10))
+    rows = indexer.block_topk * indexer.compress_ratio + 200
+    hidden = mx.random.normal((1, rows, head.args.hidden_size * head.args.hc_count)).astype(mx.bfloat16)
+    with generate.generation_mode(model, call = ("batch", "speculative")):
+        row, _ = drafter.start([5] * rows, hidden, 5)
+        for pairs in range(1, 34):
+            work = inference.first_use_work()
+            drafter.push(row, [5] * pairs, hidden[0, :pairs])
+            drafter.catch_up([], [row])
+            checked += [pairs] * (inference.first_use_work() != work)
+    assert not checked
+
+    def refuse(*args):
+        raise RuntimeError("no kernel")
+    monkeypatch.setattr(S._Qwen4HeadDrafter, "start", refuse)
+    S.warm_speculative_rounds(model)
+
+
 def test_a_qwen4_head_drafts_from_the_target_tables_shortlist(qwen4, monkeypatch):
     from mlx.utils import tree_map
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
