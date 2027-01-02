@@ -1804,6 +1804,43 @@ def test_rollout_scope_is_reentrant():
     _assert_bitwise(before, vllm_model)
 
 
+def test_rollout_scope_serves_calls_from_other_threads():
+    """A custom rollout may play its games in threads, after or before a call of its own."""
+    from concurrent.futures import ThreadPoolExecutor
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    folds = vllm_utils._MERGED_ROLLOUT_STATS["folds"]
+    pool = ThreadPoolExecutor(3)
+    with vllm_utils.vllm_rollout_scope(llm):
+        pool.submit(_turns, llm, model, 1).result(timeout = 30)  # this thread folds
+        _turns(llm, model, 1)
+        for job in [pool.submit(_turns, llm, model, 2) for _ in range(3)]: job.result(timeout = 30)
+    pool.shutdown()
+    assert vllm_utils._MERGED_ROLLOUT_STATS["folds"] - folds == 1 and len(llm.calls) == 8
+    assert all(_folded(before, seen) for _, _, seen in llm.calls)
+    assert len(llm.resets) == 2 and model._unsloth_merged_rollout_state.depth == 0
+    _assert_bitwise(before, vllm_model)
+    other = threading.Thread(target = _turns, args = (llm, model, 1), daemon = True)
+    other.start(); other.join(30)
+    assert not other.is_alive()  # this thread does not keep the lock
+
+
+def test_rollout_scope_pause_puts_the_base_back_until_the_next_call():
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    vllm_utils.vllm_rollout_scope_pause(llm)  # nothing to do outside a scope
+    with vllm_utils.vllm_rollout_scope(llm):
+        vllm_utils.vllm_rollout_scope_pause(llm)
+        _turns(llm, model, 2)
+        vllm_utils.vllm_rollout_scope_pause(llm)
+        _assert_bitwise(before, vllm_model)
+        assert len(llm.resets) == 2
+        _turns(llm, model, 1)
+        assert _folded(before, llm.calls[-1][2])
+    _assert_bitwise(before, vllm_model)
+    assert len(llm.resets) == 4
+
+
 def test_rollout_scope_reuses_one_lora_request_on_the_vllm_lora_path(monkeypatch, _isolate):
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "0")
     model, llm, vllm_model = _make_model()
