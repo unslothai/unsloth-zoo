@@ -19,7 +19,11 @@ import json as _json
 import os
 from bisect import bisect_left as _bisect_left
 from types import SimpleNamespace as _SimpleNamespace
-import torch
+try:
+    import torch
+except ModuleNotFoundError as error:
+    if error.name != "torch": raise
+    torch = None  # Apple Silicon installs have none. MLX uses this module too.
 from .prompt_completion_boundary import _find_run, _prompt_completion_boundary
 from .sharegpt_turns import (
     _CONTENT_KEY_NAMES, _ROLE_KEY_NAMES, _SYSTEM_COLUMN_NAMES, _TOOL_ROLE_NAMES,
@@ -1766,8 +1770,7 @@ def train_on_responses_only(
                     forged.add(i)
         return forged
 
-    torch_Tensor = torch.Tensor
-    torch_int64  = torch.int64
+    torch_Tensor = getattr(torch, "Tensor", None)
 
     mask_out_sequences = []
     if mask_out_tokens:
@@ -1800,7 +1803,7 @@ def train_on_responses_only(
             examples = examples.copy()
         result = _mask_documents(examples, packed)
         if not count and any(left_out := [row[0] for row in result.pop(_LEFT_OUT, ())]) and not _told_lost_reasoning:
-            worker = torch.utils.data.get_worker_info()
+            worker = None if torch is None else torch.utils.data.get_worker_info()
             if worker is None or worker.id == 0: _tell_lost_reasoning(left_out, " of this batch")
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target.
         for key in _response_loss_masks:
@@ -3312,7 +3315,7 @@ def train_on_responses_only(
             # Use the dtype: iterating long arrays is slow, and `numbers` misses `np.int64`.
             kind = getattr(getattr(value, "dtype", None), "kind", None)
             if kind is not None: return kind in "biufc"
-            if isinstance(value, torch.Tensor): return True
+            if torch is not None and isinstance(value, torch.Tensor): return True
             if isinstance(value, _numbers.Number): return True
             try: items = list(value)
             except Exception: return False

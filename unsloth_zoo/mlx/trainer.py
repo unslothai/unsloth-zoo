@@ -1448,6 +1448,15 @@ def _last_checkpoint_step(output_dir):
     return max(steps)
 
 
+def _checkpoint_folder(output_dir, step):
+    """The folder of a step under its own name: a renamed or copied one can be checkpoint-000010."""
+    folder = os.path.join(output_dir, f"checkpoint-{step}")
+    if not os.path.isdir(folder):
+        padded = re.compile(rf"checkpoint-0+{step}")
+        folder = next((str(child) for child in sorted(Path(output_dir).glob("checkpoint-0*")) if padded.fullmatch(child.name) and child.is_dir()), folder)
+    return folder
+
+
 def _require_complete_resume_checkpoint(resume_from):
     """Reject an incomplete resume dir, such as a saved adapter dir, which has only adapters.safetensors."""
     if not resume_from:
@@ -5503,7 +5512,7 @@ class MLXTrainer:
             step = _mlx_rank0_resolve_int(
                 self.distributed_world, lambda: _last_checkpoint_step(args.output_dir), "finding the last checkpoint",
             )
-            resume_from_checkpoint = os.path.join(args.output_dir, f"checkpoint-{step}")
+            resume_from_checkpoint = _checkpoint_folder(args.output_dir, step)
         self._resume_from_checkpoint = resume_from_checkpoint
         model = self.model
         self._text_shape_guard_preflight = None

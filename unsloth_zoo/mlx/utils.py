@@ -13766,27 +13766,23 @@ def _create_distributed_text_batches(
 
 
 def _torch_randperm_order(length, seed):
+    seed = 3407 if seed is None else int(seed)
     try:
         import torch
-    except Exception as exc:
-        raise ImportError(
-            "Unsloth MLX: dataset_order='torch_randperm' requires torch so MLX "
-            "Unsloth can mirror CUDA Unsloth batch order."
-        ) from exc
+    except Exception:
+        # torch.randperm on the CPU, from the same random numbers: Apple Silicon installs have no torch.
+        draws = np.random.RandomState(seed & 0xFFFFFFFF)._bit_generator.random_raw(length)
+        order = list(range(length))
+        for i, draw in enumerate(draws.tolist()):
+            j = i + draw % (length - i)
+            order[i], order[j] = order[j], order[i]
+        return order
     generator = torch.Generator()
-    generator.manual_seed(3407 if seed is None else int(seed))
+    generator.manual_seed(seed)
     return torch.randperm(length, generator=generator).tolist()
 
 
-def _length_grouped_permutation(length, seed):
-    # unsloth_zoo[mlx] may omit torch; the stdlib fallback is still seed-only, so DDP ranks agree.
-    try:
-        import torch  # noqa: F401
-    except Exception:
-        indices = list(range(length))
-        random.Random(3407 if seed is None else int(seed)).shuffle(indices)
-        return indices
-    return _torch_randperm_order(length, seed)
+_length_grouped_permutation = _torch_randperm_order
 
 
 def _finite_epoch_batch_budget(cycle_length, num_epochs, grad_accum):
@@ -19584,9 +19580,11 @@ _OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_te
 def _own_text_files(src_path, path):
     if not src_path or not os.path.isdir(src_path) or not os.path.isdir(path) or os.path.samefile(src_path, path):
         return {}
+    # Named templates, such as tool_use, are loaded beside the default one.
+    names = (*_OWN_TEXT_FILES, *(f"{file.parent.name}/{file.name}" for file in path.glob("additional_chat_templates/*.jinja")))
     return {
         name: (st.st_mtime_ns, st.st_size, st.st_ino)
-        for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
+        for name in names if (path / name).is_file() for st in [(path / name).stat()]
     }
 
 

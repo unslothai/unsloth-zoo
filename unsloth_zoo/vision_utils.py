@@ -29,7 +29,12 @@ from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, PictureRows, as_image_column, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
-import torch
+try:
+    import torch
+except ModuleNotFoundError as error:
+    if error.name != "torch": raise
+    torch = None  # Apple Silicon installs have none. MLX reads pictures with this module too.
+_no_grad = (lambda function: function) if torch is None else torch.no_grad()
 import numpy as np
 try:
     from PIL import Image
@@ -2044,7 +2049,7 @@ pass
 
 
 def _array_to_pil(image):
-    if torch.is_tensor(image):
+    if torch is not None and torch.is_tensor(image):
         image = image.detach().cpu().numpy()
     if image.dtype == np.uint8 and image.ndim in (2, 3):
         # Channel order follows transformers' infer_channel_dimension_format, which rejects 4 channels (RGBA).
@@ -3028,7 +3033,7 @@ class UnslothVisionDataCollator:
             raise ValueError("Tokenizer must define `pad_token_id` for prompt–completion collation.")
         return pad_id
 
-    @torch.no_grad()
+    @_no_grad
     def _flush_to_side(
         self,
         attention_mask: torch.Tensor,

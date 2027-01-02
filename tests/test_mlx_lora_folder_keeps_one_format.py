@@ -120,7 +120,7 @@ def test_a_peft_folder_keeps_its_format(base, old, capsys, save):
     assert _same(_logits(_load(folder)[0]), _logits(model)) and _same(_peft_logits(base, folder), _logits(model))
 
 
-@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model", "save_lora_adapters"))
 def test_plain_transformers_opens_a_peft_folder_after_a_save(base, old, save):
     pytest.importorskip("peft")
     from transformers import AutoModelForCausalLM
@@ -158,6 +158,25 @@ def test_a_folder_of_another_model_is_like_a_new_one(base, tmp_path, save):
     assert left == {name: text for name, text in first.items() if name not in ("config.json", "generation_config.json")}
     assert not (used / "tokenizer.model").exists() and ("config.json" in first) == (save == "save_model")
     assert read(mine)["config.json"] == '{"lr": 1}' and read(whole)["config.json"] == other
+
+
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model", "merged_16bit"))
+def test_a_named_template_of_another_model_is_gone(base, tmp_path, save):
+    from transformers import AutoTokenizer
+
+    model, tokenizer = _lora(base)
+    folder = tmp_path / "used"
+    other = AutoTokenizer.from_pretrained(base)
+    other.chat_template = {"default": "OLD", "tool_use": "OLD TOOLS"}
+    other.save_pretrained(folder)
+    (folder / "additional_chat_templates" / "notes.txt").write_text("mine")
+    tokenizer.chat_template = "NEW"
+    if save == "merged_16bit":
+        model.save_pretrained_merged(str(folder), tokenizer, save_method = save)
+    else:
+        SAVES[save](model, tokenizer, folder)
+    assert AutoTokenizer.from_pretrained(folder).chat_template == "NEW"
+    assert (folder / "additional_chat_templates" / "notes.txt").read_text() == "mine"
 
 
 WHOLE = ("model-00001-of-00002.safetensors", "model.safetensors.index.json", "weights.npz", "tf_model.h5", "consolidated.00.pth",
@@ -508,3 +527,19 @@ def test_a_new_folder_is_saved_as_before(base, tmp_path, capsys):
         save(model, tokenizer, tmp_path / name)
         assert detect_adapter_format(tmp_path / name) == "mlx" and _same(_logits(_load(tmp_path / name)[0]), _logits(model))
     assert "PEFT" not in capsys.readouterr().out
+
+
+def test_resume_finds_a_zero_padded_checkpoint(base, tmp_path):
+    model, tokenizer = _lora(base)
+    _trainer(model, tokenizer, tmp_path / "out", max_steps = 2, save_steps = 2).train()
+    (tmp_path / "out" / "checkpoint-2").rename(tmp_path / "out" / "checkpoint-000002")
+    model, tokenizer = _lora(base)
+    trainer = _trainer(model, tokenizer, tmp_path / "out", max_steps = 3)
+    trainer.train(resume_from_checkpoint = True)
+    assert trainer.state.global_step == 3 and [x["step"] for x in trainer.state.log_history if "loss" in x][-1] == 3
+    assert Path(trainer._resume_from_checkpoint).name == "checkpoint-000002"
+
+    from unsloth_zoo.mlx.trainer import _checkpoint_folder
+
+    (tmp_path / "out" / "checkpoint-2").mkdir()
+    assert Path(_checkpoint_folder(tmp_path / "out", 2)).name == "checkpoint-2"
