@@ -82,7 +82,7 @@ def test_transformers_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, scal
         np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-4)
 
 
-@pytest.mark.parametrize("family", ["gemma3", "mistral3"])
+@pytest.mark.parametrize("family", ["gemma3", "mistral3", "mistral3-old-rope-theta"])
 def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
     """The same keys one level down, in text_config: through mlx-vlm, and through mlx-lm as a teacher."""
     vlm_utils = pytest.importorskip("mlx_vlm.utils")
@@ -109,6 +109,10 @@ def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
     torch.manual_seed(0)
     model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32).eval()
     model.save_pretrained(tmp_path)
+    if family == "mistral3-old-rope-theta":
+        saved = json.loads((tmp_path / "config.json").read_text())
+        saved["text_config"]["rope_theta"] = 10000.0
+        (tmp_path / "config.json").write_text(json.dumps(saved))
     ids = torch.randint(0, 250, (1, 100))
     with torch.no_grad():
         expected = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.numpy()

@@ -208,6 +208,28 @@ def test_backfill_reads_the_rope_settings_model_args_default(monkeypatch, tmp_pa
     }}) == {"partial_rotary_factor": 0.25, "rope_scaling": {"rope_type": "default", "partial_rotary_factor": 0.25, "type": "default"}}
 
 
+def test_rope_parameters_win_over_an_old_rope_theta(capsys):
+    """unsloth/GLM-4.6V keeps rope_theta 10000 beside rope_parameters; transformers reads 500000."""
+    from unsloth_zoo.mlx.loader import _text_config_backfill, _with_backfills
+
+    def reads(rope_theta=10000, partial_rotary_factor=0.5):
+        pass
+
+    def moe_reads(partial_rotary_factor, rope_theta=None, rope_parameters=None):
+        pass
+
+    rope = {"rope_theta": 500000, "rope_type": "default", "partial_rotary_factor": 0.25}
+    text = {"model_type": "glm4v_text", "rope_theta": 10000.0, "rope_parameters": rope}
+    filled = _text_config_backfill(text, reads)
+    assert filled == {"text_config": {**text, "rope_theta": 500000, "partial_rotary_factor": 0.25}}
+    assert _text_config_backfill(text, moe_reads) == {"text_config": {**text, "rope_theta": 500000}}
+    _with_backfills("unsloth/GLM-4.6V-Flash", {"text_config": text}, {}, filled)
+    assert "rope_theta=500000" in capsys.readouterr().out
+    # transformers reads rope_scaling before rope_parameters. One dict per layer type is left alone.
+    assert _text_config_backfill({**text, "rope_scaling": {"rope_type": "default"}}, moe_reads) == {}
+    assert _text_config_backfill({**text, "rope_parameters": {"full_attention": rope}}, moe_reads) == {}
+
+
 def test_text_load_passes_backfilled_config(monkeypatch, tmp_path):
     import json
     import mlx_lm.utils as lm_utils

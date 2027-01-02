@@ -1029,7 +1029,12 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _text_config_backfill(text_config, args_class):
-    filled = _transformers_5_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    rope, config = text_config.get("rope_parameters"), text_config
+    if isinstance(rope, dict) and not text_config.get("rope_scaling"):
+        # unsloth/GLM-4.6V keeps an old rope_theta beside rope_parameters, which transformers reads first.
+        config = {k: v for k, v in text_config.items()
+                  if k not in ("rope_theta", "partial_rotary_factor") or rope.get(k) in (None, v)}
+    filled = _transformers_5_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
     return {"text_config": {**text_config, **filled}} if filled else {}
 
 
@@ -1049,10 +1054,10 @@ def _with_backfills(model_name, config, target, filled):
     if not filled:
         return target
     text = config.get("text_config") or {}
-    listed = {k: v for k, v in filled.get("text_config", {}).items() if v is not None and text.get(k) is None}
+    listed = {k: v for k, v in filled.get("text_config", {}).items() if v is not None and text.get(k) != v}
     listed.update((k, v) for k, v in filled.items() if k != "text_config")
     listed = ", ".join(f"{key}={reprlib.repr(value)}" for key, value in listed.items())
-    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
+    print(f"Unsloth: {model_name}'s config.json is missing or contradicts {listed}; set as transformers reads it.")
     return {**target, **filled}
 
 
