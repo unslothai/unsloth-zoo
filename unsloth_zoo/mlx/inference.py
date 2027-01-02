@@ -20203,12 +20203,13 @@ def _lane_verify_class(base):
         return base.quantized_argmax(self, linear, x, token_mask = token_mask)
 
     def can_quantized_head(self, linear):
-        return not lane_head(linear) and base.can_quantized_head(self, linear)
+        return not lane_head(linear) and super(lanes, self).can_quantized_head(linear)   # a static method on Qwen4's verifier
 
-    return _moe_verifier_class(type(f"_LaneVerify{base.__name__}", (base,), {
+    lanes = type(f"_LaneVerify{base.__name__}", (base,), {
         entry: verify, "_linear": linear, "_linears": linears, "_embedding_as_linear": embedding_as_linear,
         "quantized_linear": quantized_linear, "quantized_argmax": quantized_argmax,
-        "can_quantized_head": can_quantized_head, "_unsloth_lane_verify_native": base}))
+        "can_quantized_head": can_quantized_head, "_unsloth_lane_verify_native": base})
+    return _moe_verifier_class(lanes)
 
 
 _FAST_VERIFY_ENV = "UNSLOTH_MLX_FAST_VERIFY"
@@ -20307,16 +20308,53 @@ def fast_verify_enabled(model) -> bool:
     return fast_verify_requested(model) and fast_verify_covers(model)
 
 
+_QWEN4_HEAD_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {
+    "LanguageModel._supports_batch_invariant_decode": "dc7ce95f78c1d954",
+}}
+
+
+def _qwen4_language(lm):
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    cls = getattr(language, "LanguageModel", None)
+    return (cls is not None and isinstance(lm, cls) and type(lm).__call__ is cls.__call__
+            and getattr(type(lm), "_supports_batch_invariant_decode", None) is getattr(cls, "_supports_batch_invariant_decode", None)
+            and _resolved_bindings(_QWEN4_HEAD_CONTRACT) is not None)
+
+
+def _fp_verify_projection(p):
+    if isinstance(p, nn.QuantizedLinear):
+        native, call = nn.QuantizedLinear.__call__, type(p).__call__
+    elif isinstance(p, nn.QuantizedEmbedding):
+        native, call = nn.QuantizedEmbedding.as_linear, type(p).as_linear
+    else:
+        return False
+    return (not p.training and (p.mode, p.group_size, p.bits) in _FP_QMV_FORMATS
+            and (call is native or call in _ONE_ROW_STOCK_CALLS) and p.get("global_scale") is None)
+
+
+def _qwen4_row_head(lm):
+    if lm.args.tie_word_embeddings:
+        head = lm.model.embed_tokens
+        return not head.training and (bool(vars(head).get("_unsloth_lane_qmm")) or _fp_verify_projection(head))
+    return _fp_verify_projection(lm.get("lm_head"))
+
+
+def _fp_verify_projections(languages):
+    return sum(_fp_verify_projection(p) for lm in languages if _qwen4_language(lm) for p in lm.modules()
+               if isinstance(p, nn.QuantizedLinear) or lm.args.tie_word_embeddings and p is lm.model.embed_tokens)
+
+
 def fast_verify_covers(model) -> bool:
     """Whether Fast Verify covers `model`, whether or not it is asked for."""
-    return bool(_lane_coverage(model, None)[3])
+    _, _, languages, covered = _lane_coverage(model, None)
+    return bool(covered or _fast_verify_status(_fp_verify_projections(languages)))
 
 
 class FastVerifyStatus(NamedTuple):
     available: bool
     # "", no_lane_kernel, distributed, not_downloaded, no_eligible_projections or probe_failed
     reason: str
-    projections: int   # quantized projections the lane kernel takes; approximate before load
+    projections: int   # covered projections, approximate before load
 
     def __bool__(self):
         return self.available
@@ -20337,7 +20375,8 @@ def fast_verify_available(model):
         return FastVerifyStatus(False, "no_lane_kernel", 0)
     if getattr(model, "_unsloth_mlx_distributed_parallel_mode", None):
         return FastVerifyStatus(False, "distributed", 0)
-    return _fast_verify_status(len(_lane_coverage(model, None)[3]))
+    _, _, languages, covered = _lane_coverage(model, None)
+    return _fast_verify_status(len(covered) or _fp_verify_projections(languages))
 
 
 # Found on disk: importing mlx_vlm has side effects.
@@ -20374,17 +20413,27 @@ def fast_verify_checkpoint_available(model_dir):
         with open(shard, "rb") as file:
             tensors.update(json.loads(file.read(struct.unpack("<Q", file.read(8))[0])))
     projections = 0
+    fp = 0
+    tied = (config.get("text_config") or config).get("tie_word_embeddings", config.get("tie_word_embeddings", False))
     for name in tensors:
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
-        if prefix == name or weight is None or f"{prefix}.biases" not in tensors or len(weight["shape"]) != 2:
+        if prefix == name or weight is None or len(weight["shape"]) != 2:
             continue
         layer = layer_quantization(prefix)
-        if isinstance(layer, dict):
+        if not isinstance(layer, dict):
+            continue
+        if f"{prefix}.biases" in tensors:
             bits = layer.get("bits", 4)
             projections += matmul.lane_qmm_supported(weight["shape"][0], weight["shape"][1] * 32 // bits,
                                                      layer.get("group_size", 64), bits, layer.get("mode", "affine"))
-    return _fast_verify_status(projections)
+        elif (family is SPECULATIVE_FAMILIES["qwen4_exp"]
+              and (layer.get("mode"), layer.get("group_size"), layer.get("bits")) in _FP_QMV_FORMATS
+              and weight.get("dtype") == "U32" and tensors[name].get("dtype") == "U8"
+              and not any(f"{prefix}.{key}" in tensors for key in ("global_scale", "weight_scale_2", "weight_global_scale"))):
+            path = _module_path(prefix)
+            fp += path.startswith("model.layers.") or path == ("model.embed_tokens" if tied else "lm_head")
+    return _fast_verify_status(projections or fp)
 
 
 def lane_tile_rows(model) -> int:
@@ -20420,7 +20469,7 @@ def lane_tile_rows(model) -> int:
 
 def verify_tile_rows(model, lanes = True) -> int:
     if lanes and fast_verify_covers(model):
-        return lane_tile_rows(model)
+        return lane_tile_rows(model) or 8 * bool(_fp_verify_projections(_lane_coverage(model, None)[2]))
     return 16 if nax.nax_available() else 8
 
 
@@ -20452,6 +20501,12 @@ def _lane_block_native(module):
     return vars(cls).get("_unsloth_lane_native") or vars(cls).get("_unsloth_ane_native") or cls
 
 
+def _qwen4_supports_decode(self):
+    if vars(self).get("_unsloth_verify_scopes") and not self.training and _qwen4_row_head(self):
+        return True
+    return type(self)._supports_batch_invariant_decode(self)
+
+
 @contextmanager
 def row_invariant_lane_projections(model, *, _modules = None):
     """In speculative calls, affine projections over `_LANE_LOW_ROWS` and up to 32 rows run on `matmul.lane_qmm`."""
@@ -20459,7 +20514,7 @@ def row_invariant_lane_projections(model, *, _modules = None):
     try:
         with ane._LOCK, _VERIFY_LOCK, _DENSE_QMM_LOCK, repack.publication_lock:
             target, native, found, covered = _lane_coverage(model, _modules)
-            if covered:
+            if covered or _fp_verify_projections(found):
                 bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
                 if bindings is not None and nax.kernel_probe_passed(
                         matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available):
@@ -20487,12 +20542,18 @@ def row_invariant_lane_projections(model, *, _modules = None):
                         block._unsloth_lane_block = swapped
                         if "_unsloth_ane_native" not in vars(type(block)):
                             block.__class__ = swapped
+                    # Only the forward can use singleton rows. Fused argmax still needs mlx-vlm's affine head.
+                    for lm in found:
+                        if _qwen4_language(lm) and _qwen4_row_head(lm):
+                            vars(lm).setdefault("_supports_batch_invariant_decode", MethodType(_qwen4_supports_decode, lm))
         yield model
     finally:
         with ane._LOCK, _VERIFY_LOCK, _DENSE_QMM_LOCK, repack.publication_lock:
             for owner in owners:
                 owner._unsloth_lane_verify_scopes -= 1
                 if not owner._unsloth_lane_verify_scopes:
+                    if getattr(vars(owner).get("_supports_batch_invariant_decode"), "__func__", None) is _qwen4_supports_decode:
+                        del vars(owner)["_supports_batch_invariant_decode"]
                     keep_prefill = bool(owner.__dict__.get("_unsloth_swiglu_prefill_scopes"))
                     for name in ("_unsloth_lane_verify_scopes", "_unsloth_lane_qmm", "_unsloth_lane_qmm_ready",
                                  "_unsloth_lane_bindings", *(() if keep_prefill else ("_unsloth_lane_block",))):
@@ -20670,7 +20731,7 @@ class _TargetHeadFP32(nn.Module):
         self._training = head.training
         self._bindings = bindings
         self._head_type, self._head_call = type(head), type(head).__call__
-        self._stock_call = nn.QuantizedLinear.__call__ if type(head) is repack.RepackedLinear else None
+        self._stock_call = nn.QuantizedLinear.__call__ if isinstance(head, repack.RepackedLinear) else None
         self._layout = (head.group_size, head.bits, head.mode)
         self._scopes = 0
 
@@ -20741,6 +20802,8 @@ class _TargetHeadFP32(nn.Module):
 
     def _served(self, p, x):
         """(output, whether the lane kernel produced it): the stock head's until x's shape is admitted."""
+        if (record := repack.read_record(p)) is not None:   # not a lane tile: only its own reader decodes it
+            return record.project(x, verify = True), True
         with repack.read_repacked(p) as owner:
             if owner is not None and owner._lane_direct(x):
                 flat = x.reshape(-1, x.shape[-1])
@@ -20916,8 +20979,7 @@ def _ranked_head_fallback(head, flat, req, keys):
 
 
 def _fp32_target_head(head, bindings):
-    if (isinstance(head, nn.Module) and not head.training and "bias" not in head
-            and getattr(head, "bits", None) in (4, 8) and vars(head).get("_unsloth_lane_qmm")):
+    if isinstance(head, nn.Module) and not head.training and "bias" not in head and vars(head).get("_unsloth_lane_qmm"):
         return _TargetHeadFP32(head, bindings)
 
 
@@ -21474,8 +21536,8 @@ class _SparseDrafter:
             model, selector = self.model, self.selector
             length = int(block_size) - 1
             shape = self.head_shape(1, length, None, hidden)
-            if shape is None and ("_unsloth_vocabulary_native" not in vars(type(model)) or not self._eligible(1, length, None, hidden)):
-                raise RuntimeError("a draft tree needs the sparse head's lane kernel")
+            if shape is None and not self._eligible(1, length, None, hidden):
+                raise RuntimeError("a draft tree needs the block drafting it was built for")
             anchor = mx.array([last_bonus], mx.int32) if isinstance(last_bonus, int) else last_bonus.reshape(-1).astype(mx.int32)
             masks = mx.full((1, length), int(model.config.mask_token_id), dtype = mx.int32)
             if self.window_context is not None:

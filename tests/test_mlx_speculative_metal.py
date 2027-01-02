@@ -3949,6 +3949,96 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
 
 
+@pytest.mark.parametrize("fmt", [
+    None, dict(group_size = 32, bits = 8, mode = "mxfp8"), dict(group_size = 32, bits = 4, mode = "mxfp4"),
+    dict(group_size = 16, bits = 4, mode = "nvfp4"), dict(group_size = 64, bits = 5), "tied", "no affine projection"])
+def test_fast_verify_serves_a_qwen4_target_whatever_its_heads_format(monkeypatch, fmt):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import speculative as S
+    model, _ = _qwen4_model()
+    head = nn.Linear(512, 1024, bias = False)
+    head.set_dtype(mx.bfloat16)
+    lm = model.language_model
+    if fmt == "tied":
+        lm.args.tie_word_embeddings = True
+        del lm.lm_head
+    elif fmt == "no affine projection":
+        model.language_model = lm = type(lm)(lm.args, lm.config)
+        lm.set_dtype(mx.bfloat16)
+        nn.quantize(lm, group_size = 32, bits = 4, mode = "mxfp4")
+        model.eval()
+    else:
+        lm.lm_head = (nn.QuantizedLinear.from_linear(head, **fmt) if fmt else head).eval()
+    _tree_mode(model, monkeypatch, held = False)
+    drafter = _tree_drafter(model)
+    S.warm_speculative_rounds(model)
+    assert drafter.tree_budget is not None and list(drafter.tree_budget.prior_work) == list(range(3, 9))
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_qwen4_fp_only_verify_uses_no_affine_reader(tmp_path, monkeypatch, tied):
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp.language import _QWEN4_BATCH_INVARIANT_FORWARD as verifier
+    from unsloth_zoo.mlx import inference as I, nax
+    model, _ = _qwen4_model()
+    lm = model.language_model
+    lm.args.tie_word_embeddings = tied
+    model.language_model = lm = type(lm)(lm.args, lm.config)
+    fmt = dict(group_size = 32, bits = 4, mode = "mxfp4")
+    nn.quantize(lm, **fmt)
+    model.eval()
+    head, path = (lm.model.embed_tokens, "model.embed_tokens") if tied else (lm.lm_head, "lm_head")
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"{path}.{k}": v for k, v in head.parameters().items()})
+    config = dict(model_type = "qwen4_exp", quantization = fmt, tie_word_embeddings = tied)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    _tree_mode(model, monkeypatch, held = False)
+    assert I.fast_verify_checkpoint_available(tmp_path) and I.fast_verify_available(model)
+    (tmp_path / "config.json").write_text(json.dumps({**config, "model_type": "qwen3_5"}))
+    assert not I.fast_verify_checkpoint_available(tmp_path)
+    if not tied:
+        nvfp = dict(group_size = 16, bits = 4, mode = "nvfp4")
+        packed = nn.QuantizedLinear(512, 1024, bias = False, **nvfp)
+        (tmp_path / "config.json").write_text(json.dumps({**config, "quantization": nvfp}))
+        for key in ("weight_scale_2", "weight_global_scale"):
+            tensors = {f"lm_head.{k}": v for k, v in packed.parameters().items()}
+            tensors[f"lm_head.{key}"] = mx.array(1.5)
+            mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+            assert not I.fast_verify_checkpoint_available(tmp_path)
+    assert I.verify_tile_rows(model) == 8 and not lm._supports_batch_invariant_decode()
+    with I.row_invariant_lane_projections(model):
+        assert not lm._supports_batch_invariant_decode()
+        with I.exact_batch_invariant_decode(model):
+            assert lm._supports_batch_invariant_decode()
+        assert not lm._supports_batch_invariant_decode()
+    with I.exact_batch_invariant_decode(model):
+        with monkeypatch.context() as refused:
+            refused.setattr(I, "_QWEN4_HEAD_CONTRACT", {"mlx_vlm.models.qwen4_exp.language": {"missing": None}})
+            assert not I.fast_verify_enabled(model)
+            with I.row_invariant_lane_projections(model):
+                assert not lm._supports_batch_invariant_decode()
+        with I.row_invariant_lane_projections(model):
+            assert lm._supports_batch_invariant_decode() and not vars(head).get("_unsloth_lane_qmm")
+            with I.row_invariant_lane_projections(model):
+                head.train()
+                assert not lm._supports_batch_invariant_decode()
+                head.eval()
+            assert lm._supports_batch_invariant_decode()
+            if not tied:
+                assert not verifier.can_quantized_head(head)
+        assert not lm._supports_batch_invariant_decode()
+        with monkeypatch.context() as refused:
+            refused.setattr(nax, "kernel_probe_passed", lambda *args: False)
+            with I.row_invariant_lane_projections(model):
+                assert not lm._supports_batch_invariant_decode()
+
+    if not tied:
+        lm.lm_head = nn.Linear(512, 1024, bias = False).eval()
+        assert I.fast_verify_covers(model)
+        monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: False)
+        assert not I.fast_verify_enabled(model)
+        assert I.verify_tile_rows(model) == I.verify_tile_rows(model, lanes = False)
+
+
 def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
