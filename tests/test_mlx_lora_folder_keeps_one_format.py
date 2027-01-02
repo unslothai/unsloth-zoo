@@ -122,7 +122,6 @@ def test_a_peft_folder_keeps_its_format(base, old, capsys, save):
 
 @pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
 def test_plain_transformers_opens_a_peft_folder_after_a_save(base, old, save):
-    """config.json would make Transformers 5 look for a whole model there, and an earlier version left one."""
     pytest.importorskip("peft")
     from transformers import AutoModelForCausalLM
 
@@ -158,7 +157,6 @@ def test_a_folder_of_another_model_is_like_a_new_one(base, tmp_path, save):
     first = read(new)
     assert left == {name: text for name, text in first.items() if name not in ("config.json", "generation_config.json")}
     assert not (used / "tokenizer.model").exists() and ("config.json" in first) == (save == "save_model")
-    # A file of the user's own and the config of a whole model in the folder stay.
     assert read(mine)["config.json"] == '{"lr": 1}' and read(whole)["config.json"] == other
 
 

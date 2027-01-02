@@ -19568,7 +19568,6 @@ _OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_te
 
 
 def _own_text_files(src_path, path):
-    """Stamps of these files in `path`. Empty when nothing is known to replace them with."""
     if not src_path or not os.path.isdir(src_path) or not os.path.isdir(path) or os.path.samefile(src_path, path):
         return {}
     return {
@@ -19587,7 +19586,6 @@ def _remove_earlier_file(file):
 
 
 def _holds_whole_model(folder):
-    """Weights other than those of a LoRA or a training checkpoint."""
     return os.path.isdir(folder) and any(
         name.endswith((".safetensors", ".gguf", ".npz", ".h5", ".msgpack", ".onnx", ".index.json"))
         or name.startswith(("pytorch_model", "consolidated"))
@@ -19606,7 +19604,7 @@ def _is_model_config(file):
         return False
     try:
         config = json.loads(text)
-    except ValueError:  # a save that was cut off
+    except ValueError:
         return not text.strip() or '"model_type"' in text or '"architectures"' in text
     return isinstance(config, dict) and "model_type" in config
 
@@ -19618,7 +19616,6 @@ def _drop_unchanged_text_files(src_path, path, before):
 
 
 def _save_tokenizer_and_sidecars(tokenizer, src_path, path, adapter=False):
-    """adapter: only replaces what an earlier model left, and adds no other file of the base model."""
     before = {} if adapter and _holds_whole_model(path) else _own_text_files(src_path, path)
     _save_tokenizer(tokenizer, path)
     dropped = _drop_unchanged_text_files(src_path, path, before)
@@ -19627,8 +19624,7 @@ def _save_tokenizer_and_sidecars(tokenizer, src_path, path, adapter=False):
 
 
 def _settle_adapter_config(folder, sources, adapter_format, add=True):
-    """config.json beside a LoRA: the base model's in the MLX format, none in the PEFT format, as with PEFT itself.
-    Transformers 5 takes a folder with config.json for a whole model and then finds no weights."""
+    """config.json beside a LoRA: the base model's in the MLX format, none in the PEFT format, since Transformers 5 would look for a whole model there."""
     folder = Path(folder)
     target = folder / "config.json"
     if os.path.lexists(target):
@@ -19642,7 +19638,6 @@ def _settle_adapter_config(folder, sources, adapter_format, add=True):
     for source in sources:
         if source is None:
             continue
-        # Override dirs link back to the snapshot: a refused link falls through.
         config = Path(source) / "config.json"
         if config.is_file() and _asset_link_stays_in_the_model(config, source):
             data = config.read_bytes()
@@ -20539,7 +20534,7 @@ def _push_lora_adapters_to_hub(
         "generation_config.json",
         ".gitattributes",
     ]
-    if adapter_format != "peft":  # see _settle_adapter_config
+    if adapter_format != "peft":
         _lora_allow_patterns.append("config.json")
     if keep_card is False:
         _lora_allow_patterns.append("README.md")
