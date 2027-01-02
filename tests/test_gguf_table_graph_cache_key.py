@@ -72,7 +72,6 @@ def test_a_chain_of_gguf_layers_reads_one_static_table(monkeypatch):
     monkeypatch.setattr(ops, "_dequant_tile", lambda *args: (16, 1))
     monkeypatch.setattr(ops, "ggml_row_bytes", lambda ggml_type, K: K)
     monkeypatch.setattr(ops._tk, "dequantize_kernel", Kernel())
-    # Dynamic shapes would add sizes to the inputs of the graph.
     monkeypatch.setattr("torch._dynamo.config.assume_static_by_default", True)
     saved = dict(vars(ops._GRAPH_TABLES))
     vars(ops._GRAPH_TABLES).clear()
