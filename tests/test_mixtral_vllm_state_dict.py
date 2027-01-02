@@ -175,7 +175,9 @@ def _assert_rebuilds(monkeypatch, hf, config):
         assert param.untyped_storage().data_ptr() in storages, name
     ids = torch.randint(1, config.vocab_size, (1, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
-        torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
+        # With a cache, transformers 5.5 and 5.6 raise for a hybrid without Mamba layers.
+        got, want = (model(input_ids = ids, use_cache = False).logits for model in (rebuilt, hf))
+    torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-5)
 
 
 @pytest.mark.parametrize("kind,overrides", [
