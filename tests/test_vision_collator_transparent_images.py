@@ -3,8 +3,9 @@
 
 import base64
 import io
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -133,6 +134,43 @@ def test_the_model_sees_what_the_stock_processor_shows(family, picture, tmp_path
         if not _same(_values(image_processor, _through(collator, **{way: source()})), want)
     ]
     assert not wrong
+
+
+def _palette_alone(size = (2, 1)):
+    picture = Image.new("P", size)
+    picture.paste(1, (size[0] // 2, 0, *size))
+    picture.putpalette([0, 0, 0, 0, 9, 9, 9, 255], "RGBA")
+    return picture
+
+
+@pytest.mark.parametrize("family", PROCESSORS)
+def test_a_processor_called_directly_sees_alphas_kept_only_in_the_palette(family):
+    image_processor, picture = _image_processor(family), _palette_alone((224, 224))
+    assert _same(_values(image_processor, picture), _values(image_processor, picture.convert("RGBA")))
+
+
+def test_vllm_sees_alphas_kept_only_in_the_palette(monkeypatch):
+    vllm_image = ModuleType("vllm.multimodal.image")
+    vllm_image._has_transparency = lambda image: image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
+    multimodal = ModuleType("vllm.multimodal")
+    multimodal.image = vllm_image
+    for module in (ModuleType("vllm"), multimodal, vllm_image): monkeypatch.setitem(sys.modules, module.__name__, module)
+    image_alpha.patch_vllm_palette_alpha()
+    patched = vllm_image._has_transparency
+    image_alpha.patch_vllm_palette_alpha()
+    assert vllm_image._has_transparency is patched
+    assert patched(_palette_alone()) and patched(_icon()) and not patched(Image.new("P", (2, 1)))
+    del vllm_image._has_transparency
+    image_alpha.patch_vllm_palette_alpha()
+
+
+def test_alphas_kept_only_in_the_palette_are_seen():
+    picture = _palette_alone()
+    assert image_alpha.has_transparency(picture)
+    assert np.asarray(image_alpha._on_white(picture)).tolist() == [[[255] * 3, [9] * 3]]
+    opaque = Image.new("P", (2, 1))
+    opaque.putpalette([0, 0, 0, 9, 9, 9])
+    assert not image_alpha.has_transparency(opaque)
 
 
 @pytest.mark.parametrize("family", PROCESSORS)
