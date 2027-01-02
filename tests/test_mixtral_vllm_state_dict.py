@@ -175,7 +175,9 @@ def _assert_rebuilds(monkeypatch, hf, config):
         assert param.untyped_storage().data_ptr() in storages, name
     ids = torch.randint(1, config.vocab_size, (1, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
-        torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
+        # With a cache, transformers 5.5 and 5.6 raise for a hybrid without Mamba layers.
+        got, want = (model(input_ids = ids, use_cache = False).logits for model in (rebuilt, hf))
+    torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-5)
 
 
 @pytest.mark.parametrize("kind,overrides", [
@@ -187,13 +189,7 @@ def _assert_rebuilds(monkeypatch, hf, config):
     ("GraniteMoeHybrid", dict(shared_intermediate_size = 12, layer_types = ["attention"] * 2, num_local_experts = 0, position_embedding_type = "rope", mamba_n_heads = 4)),
 ])
 def test_granite_moe_shares_all_weights_with_vllm(monkeypatch, kind, overrides):
-    hf, config = _tiny_granite(monkeypatch, kind, **overrides)
-    try:
-        hf(input_ids = torch.ones(1, 4, dtype = torch.long))
-    except ValueError as error:
-        if "has_previous_state" not in str(error): raise
-        pytest.skip(f"transformers cannot run a hybrid without Mamba layers: {error}")
-    _assert_rebuilds(monkeypatch, hf, config)
+    _assert_rebuilds(monkeypatch, *_tiny_granite(monkeypatch, kind, **overrides))
 
 
 @pytest.mark.parametrize("kind", ["GraniteMoe", "GraniteMoeShared", "GraniteMoeHybrid"])
