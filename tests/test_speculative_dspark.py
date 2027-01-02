@@ -442,6 +442,50 @@ def test_context_states_from_layers_on_different_devices():
     assert ctx.device.type == "cuda" and ctx.shape[-1] == 2 * cap[LAYERS[0]].shape[-1]
 
 
+@pytest.mark.parametrize("case,cap,width", [
+    ("masked", 32, 8), ("empty", 32, 8), ("unmasked", 32, 24), ("saturated", 11, 11),
+])
+def test_prediction_step_bounds_anchor_blocks_without_changing_samples(tmp_path, case, cap, width):
+    target = _target()
+    drafter = _drafter(target, num_draft_layers = 1)
+    ids = torch.randint(0, VOCAB - 1, (2, 24), generator = torch.Generator().manual_seed(3))
+    batch = {"input_ids": ids}
+    if case != "unmasked":
+        batch["attention_mask"] = torch.ones_like(ids)
+    if case == "masked":
+        # Five adjacent pairs in row 0 and eight (5 + 3) in row 1, across a gap and right padding.
+        batch["labels"] = ids.clone()
+        batch["labels"][0, :18] = -100
+        batch["labels"][1, :2] = -100
+        batch["labels"][1, 8] = -100
+        batch["attention_mask"][1, 13:] = 0
+    if case == "empty":
+        batch["labels"] = torch.full_like(ids, -100)
+    args = DSparkTrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True,
+                                   dspark_num_anchors = cap, save_strategy = "no")
+    trainer = UnslothDSparkTrainer(model = drafter, target_model = target, args = args)
+    model = drafter.eval()
+    real = drafter.forward_train
+    seen = []
+
+    def spy(context, input_ids, loss_mask, num_anchors, generator, anchors):
+        # Replay with the untrimmed cap for the reference pass.
+        out = real(context, input_ids, loss_mask, cap if seen else num_anchors, generator, anchors)
+        seen.append((out["keep"].shape[1], out["anchors"][out["keep"]]))
+        return out
+
+    drafter.forward_train = spy
+    torch.manual_seed(17)
+    loss = trainer.prediction_step(model, batch, prediction_loss_only = True)[0]
+    rng = torch.get_rng_state()
+    torch.manual_seed(17)
+    ref = trainer.prediction_step(model, batch, prediction_loss_only = True)[0]
+    assert [s[0] for s in seen] == [width, cap]
+    assert torch.equal(seen[0][1], seen[1][1]) and torch.equal(rng, torch.get_rng_state())
+    assert torch.allclose(loss, ref, rtol = 1e-6, atol = 1e-7)
+    assert args.dspark_num_anchors == cap
+
+
 def test_trainer_trims_unused_anchor_blocks_without_changing_loss_or_gradients(tmp_path):
     target = _target().double()
     drafter = _drafter(target, num_draft_layers = 2, confidence_head = True).train()
