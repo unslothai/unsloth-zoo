@@ -95,14 +95,12 @@ def test_without_a_mask_only_a_sure_padding_token_goes(kind, left):
 
     short = [*TEXTS, [*range(40, 47), EOS]]
     assert after(short, PAD, "<pad>") == short
-    # <|endoftext|> can end a text too, so a single one is no proof.
     assert after(TEXTS, PAD, "<|endoftext|>") == TEXTS
     assert after([TEXTS[2], short[3]], PAD, "<|endoftext|>") is None
     assert after([[11, 12]], PAD, "<|endoftext|>") == ([[11, 12]] if left else [[11, 12, PAD]])
     assert after(TEXTS, EOS, "</s>") == TEXTS
     assert after([[11, 12]], EOS, "</s>") == ([[11, 12]] if left else [[11, 12, EOS]])
     assert after(TEXTS, 3, "<unk>") is None
-    # The last of these could be the start of the text.
     assert after(TEXTS, 1, "<s>") == (None if left else TEXTS)
 
 

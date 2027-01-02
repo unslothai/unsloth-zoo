@@ -5141,7 +5141,6 @@ def sft_prepare_dataset(
     pass
 
     if not do_tokenize and getattr(self, "data_collator", None) is not None:
-        # A set given to evaluate(). Unsloth does this to the sets of the trainer before TRL reads them.
         from unsloth_zoo.padded_rows import drop_padding, pads_rows
         if pads_rows(self.data_collator): dataset = drop_padding(dataset, processing_class)
     column_names = set(next(iter(dataset), {}).keys())

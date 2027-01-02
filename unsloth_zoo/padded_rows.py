@@ -14,38 +14,31 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""SFT rows that were tokenized and padded before training. TRL's collator makes a new attention mask and label for every
-token in `input_ids`, so padding that is already there would be read and trained."""
-
 import os
 
 __all__ = ["drop_padding", "pads_rows"]
 
 
 def pads_rows(collator):
-    """Whether this collator pads rows of different lengths itself: one of the user may only stack them."""
+    """Whether this collator pads rows of different lengths itself; a user's own collator may only stack them."""
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
     return collator is None or type(collator) in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq) or \
         type(collator).__module__.startswith("trl.")
 
 
 class _Padding:
-    """Finds the tokens of a row that stay. An end of text that was only written as padding stays once."""
+    """Keeps the first end of text that padding wrote. Without a mask, a pad not named like `<pad>` needs two in a row to be padding."""
 
     def __init__(self, tokenizer):
         self.eos = getattr(tokenizer, "eos_token_id", None)
         self.pad = pad = getattr(tokenizer, "pad_token_id", None)
         self.fills = [token for token in (pad, self.eos) if token is not None]
         if pad == getattr(tokenizer, "unk_token_id", None): self.pad = None
-        # It can be the first token of the text then.
         self.left = pad != getattr(tokenizer, "bos_token_id", None)
-        # Without an attention_mask: <pad> is padding wherever a row starts or ends with it. An end of text or Qwen's
-        # <|endoftext|> can end the text itself, so it takes two of them, and the first stays.
         self.only_pads = "pad" in str(getattr(tokenizer, "pad_token", None)).lower()
         self.least = 1 if self.only_pads else 2
 
     def kept(self, ids, mask, starts, stops):
-        """NumPy: which tokens of the rows `ids[start:stop]` stay."""
         import numpy as np
         if mask is not None:
             keep = mask != 0
@@ -76,7 +69,6 @@ class _Padding:
 
 
 def _flat(column):
-    """The tokens of a list column and where its rows start and stop, or None for anything else."""
     import numpy as np
     import pyarrow as pa
     if isinstance(column, pa.ChunkedArray):
@@ -95,7 +87,6 @@ def _is_number(kind):
 
 
 def _new_mask(ids, mask, keep, padding):
-    """A word the user hid stays hidden, the end of text that padding gave the row is read."""
     import numpy as np
     return np.where(ids == padding.eos, 1, mask)[keep].astype(mask.dtype)
 
@@ -106,7 +97,6 @@ def _numbers(values):
 
 
 def _has_padding(table, padding):
-    """Reads the attention_mask up to the first 0; without one, one or two tokens at each end of a row."""
     import pyarrow.compute as pc
     if "attention_mask" in table.column_names:
         for batch in table.select(["attention_mask"]).to_batches(max_chunksize = 1000):
@@ -152,7 +142,6 @@ def _drop_table(table, padding):
     ends = np.concatenate([[0], np.cumsum(keep)])[offsets]
     for i, name in enumerate(table.column_names):
         column = _flat(table.column(i))
-        # Only a column with one entry for each token is cut with the tokens.
         if column is None or not np.array_equal(column[2], offsets): continue
         kind, values, _ = column
         if name == "attention_mask": values = pa.array(_new_mask(ids, mask, keep, padding)).cast(values.type)
@@ -164,7 +153,6 @@ def _drop_table(table, padding):
 
 
 def _drop_batch(batch, padding):
-    """The same for the rows of a stream, which have no Arrow table."""
     import numpy as np
     from .dataset_utils import _same_length
     batch = {name: list(batch[name]) for name in batch}
@@ -198,9 +186,7 @@ def _with_any_length(features):
 
 
 def drop_padding(dataset, processing_class):
-    """Removes the padding of rows that are already tokenized: what `attention_mask` hides at their start and end, and hidden
-    padding or end of text tokens between. Rows without that column only lose what is surely padding at their start and end.
-    UNSLOTH_DROP_ROW_PADDING=0 switches this off."""
+    """Removes padding from tokenized rows, which TRL's collator would otherwise train on; UNSLOTH_DROP_ROW_PADDING=0 switches this off."""
     from datasets import Dataset, IterableDataset
     from .dataset_utils import _MEDIA_INPUTS, _iterable_batch_size, _map_to_disk_kwargs, rank_zero_first
     if os.environ.get("UNSLOTH_DROP_ROW_PADDING", "1").strip().lower() in ("0", "false", "off", "no"): return dataset
@@ -228,7 +214,6 @@ def drop_padding(dataset, processing_class):
             desc = "Unsloth: Removing the padding of the rows", **_map_to_disk_kwargs(dataset),
         )
     if len(cut) == 0: raise ValueError("Unsloth: `attention_mask` is 0 for every token of the dataset, so there is nothing to train on.")
-    # The padding was only in rows that select() left out, or only words are hidden.
     if _count_tokens(cut) == _count_tokens(dataset): return dataset
     print(
         "Unsloth: Your tokenized rows already have padding. It is removed, so that it is not trained. Batches are padded as needed."
