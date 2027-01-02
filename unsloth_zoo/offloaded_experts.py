@@ -191,7 +191,8 @@ def plan_scratch(blocks, stacks, room):
     rest, whole = {}, {}
     for b, s in zip(blocks, stacks):
         taken = set(_weights_of(s))
-        rest[b.home] = rest.get(b.home, 0) + sum(_spec(b, k)[2] + 512 for k in range(len(b.params)) if k not in taken)
+        rest[b.home] = rest.get(b.home, 0) + sum(
+            _spec(b, k)[2] + 512 for k in range(len(b.params)) if k not in taken and not b.in_vram())
         whole[b.home] = max(whole.get(b.home, 0), sum(-(-_spec(b, k)[2] // 256) * 256 for ks in s.values() for k in ks))
     left = {d: room.get(d, 0) - rest[d] for d in whole}
     if any(left[d] < n for d, n in whole.items()):
@@ -253,6 +254,8 @@ def _source(block, k, experts):
 
 
 def _whole(block, k):
+    if block.in_vram():
+        return block.host[k]
     if block.disk is None:
         return block.host[k].to(block.home, copy = True, non_blocking = True)
     shape, dtype, nbytes = _spec(block, k)
@@ -446,6 +449,10 @@ class OffloadedExperts:
                 out.append((e, placed, [weights.index(x) for x in held], table))
         return out
 
+    def _read_by_row(self):
+        """The blocks whose stacks move. A whole layer that stays keeps its tables: nothing would build them again here."""
+        return [b for b, stacks in zip(self.blocks, self.stacks) if stacks]
+
     def _borrow(self, placed):
         """The whole stacks go, those of the lent layers and the scratch stacks: the cache gets their memory."""
         from . import block_swap
@@ -453,7 +460,7 @@ class OffloadedExperts:
         for d in self.streams:
             torch.cuda.synchronize(d)
         self.borrowed, self.serial = True, next(_SERIAL)
-        block_swap._forget_stack_views(self.blocks)
+        block_swap._forget_stack_views(self._read_by_row())
         shapes = [[p.shape for p in e.params] for e, *_ in placed]
         for b in self.lent:
             b.evict()
@@ -476,7 +483,7 @@ class OffloadedExperts:
         for d in self.streams:
             torch.cuda.synchronize(d)
         self.serial = next(_SERIAL)
-        block_swap._forget_stack_views(self.blocks)
+        block_swap._forget_stack_views(self._read_by_row())
         for entry in self.layers:
             for e in entry:
                 e.module.__dict__.pop(PLACED_EXPERTS, None)

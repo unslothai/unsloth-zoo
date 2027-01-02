@@ -214,6 +214,82 @@ def test_routed_experts_give_the_results_of_whole_layers(card, experts, prompt, 
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
 
+def _sft_copies(monkeypatch, sw, layers, reversible = False):
+    """What SFT does with free card memory: whole layers are copied there, their RAM copy stays."""
+    monkeypatch.setattr(mod._Block, "in_vram", lambda b: b.ram_copy is not None)
+    sw._to_spill = set()
+    size = sw.blocks[0].nbytes()
+    assert sw.promote_host_to_vram({_CARD: layers * size}, reversible = reversible) == (layers, layers * size)
+    return [i for i, b in enumerate(sw.blocks) if b.in_vram()]
+
+
+@pytest.mark.parametrize("copies", [1, 3])
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_layers_sft_copied_to_the_card_stay_there_and_the_others_read_routed_experts(card, monkeypatch, experts, copies):
+    layers = [Layer(s, experts) for s in range(6)]
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(n)) for n in (40, 1, 2, 40, 1)]
+    with torch.no_grad():
+        want = [torch.nn.Sequential(*layers)(x) for x in xs]
+        sw = _swap(layers)
+        copied = _sft_copies(monkeypatch, sw, copies)
+        # No byte is asked for the copies: they already count as used.
+        room = _room_one(types.SimpleNamespace(blocks = [b for b in sw.blocks if not b.in_vram()]), 0)
+        assert sw.lift({_CARD: room}) == (0, 0) and sw.lift_experts({_CARD: room - 1}) == 0
+        for _ in range(2):
+            assert sw.lift_experts({_CARD: room}) == 6 - copies
+            for i, b in enumerate(sw.blocks):
+                assert bool(sw._experts.layers[i]) == (i not in copied)
+                if i in copied:
+                    assert all(p.data_ptr() == t.data_ptr() for p, t in zip(b.params, b.host))
+            for x, y in zip(xs, want):
+                assert torch.equal(_run(sw, layers, x), y)
+            assert sw._experts.report()["forwards"] > 0
+            assert sw.unlift() and [i for i, b in enumerate(sw.blocks) if b.in_vram()] == copied
+        assert sw.demote_host_promotions()[0] == copies
+        _sft_copies(monkeypatch, sw, 1, reversible = True)   # a generate's own copies go back before a reader is made
+        assert sw.lift_experts({_CARD: 1 << 20}) == 0
+
+
+@pytest.mark.parametrize("why", ["another reason", "cards", "disk"])
+def test_sft_copies_beside_other_card_layers_several_cards_or_disk_keep_whole_layers(card, monkeypatch, why):
+    sw, other = _swap([Layer(s) for s in range(4)]), torch.device("cuda", 1)
+    copied, = _sft_copies(monkeypatch, sw, 1)
+    b = sw.blocks[copied - 1]
+    if why == "cards":
+        b.home, b.streams, sw.streams[other] = other, {other: _Event()}, _Event()
+    elif why == "disk":
+        sw._disk_tier = types.SimpleNamespace(drain = lambda: None)
+    else:
+        monkeypatch.setattr(mod._Block, "in_vram", lambda x: x is b or x.ram_copy is not None)
+    assert sw.lift_experts({_CARD: 1 << 20, other: 1 << 20}) == 0 and sw._experts is None
+
+
+def test_sft_generate_sft_generate_in_one_session(card, monkeypatch):
+    layers, x = [Layer(s) for s in range(6)], torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        want = torch.nn.Sequential(*layers)(x)
+        sw = _swap(layers)
+
+        def generate(read):
+            assert sw.lift_experts({_CARD: 1 << 20}) == read
+            for _ in range(3):
+                assert torch.equal(_run(sw, layers, x), want)
+            assert sw._experts.report()["hits"] > 0
+
+        _sft_copies(monkeypatch, sw, 2)
+        generate(4)
+        # Training may copy more layers, or take all copies back, before the reader is gone.
+        assert sw.promote_host_to_vram({_CARD: sw.blocks[0].nbytes()})[0] == 1
+        assert torch.equal(_run(sw, layers, x), want)
+        assert sw.unlift()
+        generate(3)
+        assert sw.demote_host_promotions()[0] == 3
+        assert torch.equal(_run(sw, layers, x), want)
+        assert sw.unlift() and not any(b.in_vram() or b.resident or b.ram_copy for b in sw.blocks)
+        assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
+        generate(6)
+
+
 @pytest.mark.parametrize("slots", [-_EXPERTS, -1])
 def test_one_scratch_stack_where_two_do_not_fit(card, slots):
     layers = [Layer(s) for s in range(3)]
