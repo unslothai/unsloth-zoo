@@ -19580,7 +19580,7 @@ _OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_te
 def _own_text_files(src_path, path):
     if not src_path or not os.path.isdir(src_path) or not os.path.isdir(path) or os.path.samefile(src_path, path):
         return {}
-    names =(*_OWN_TEXT_FILES, *(f"{file.parent.name}/{file.name}" for file in path.glob("additional_chat_templates/*.jinja")))
+    names = (*_OWN_TEXT_FILES, *(f"{file.parent.name}/{file.name}" for file in path.glob("additional_chat_templates/*.jinja")))
     return {
         name: (st.st_mtime_ns, st.st_size, st.st_ino)
         for name in names if (path / name).is_file() for st in [(path / name).stat()]

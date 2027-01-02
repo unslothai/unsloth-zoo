@@ -1449,6 +1449,7 @@ def _last_checkpoint_step(output_dir):
 
 
 def _checkpoint_folder(output_dir, step):
+    # A renamed or copied checkpoint can have leading zeros.
     folder = os.path.join(output_dir, f"checkpoint-{step}")
     if not os.path.isdir(folder):
         padded = re.compile(rf"checkpoint-0+{step}")

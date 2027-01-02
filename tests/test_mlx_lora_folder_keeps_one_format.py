@@ -179,12 +179,38 @@ def test_a_named_template_of_another_model_is_gone(base, tmp_path, save):
     assert (folder / "additional_chat_templates" / "notes.txt").read_text() == "mine"
 
 
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model", "merged_16bit"))
+def test_a_named_template_of_this_model_stays(base, tmp_path, save):
+    from transformers import AutoTokenizer
+
+    model, tokenizer = _lora(base)
+    tokenizer.chat_template = templates = {"default": "NEW", "tool_use": "NEW TOOLS"}
+    for _ in range(2):
+        if save == "merged_16bit":
+            model.save_pretrained_merged(str(tmp_path / "used"), tokenizer, save_method = save)
+        else:
+            SAVES[save](model, tokenizer, tmp_path / "used")
+        assert AutoTokenizer.from_pretrained(tmp_path / "used").chat_template == templates
+
+
+@pytest.mark.parametrize("whole", (False, True))
+def test_save_lora_adapters_in_the_mlx_format_settles_the_config(base, tmp_path, whole):
+    model, _ = _lora(base)
+    other = '{"model_type": "qwen3"}'
+    (tmp_path / "used").mkdir()
+    for name in ("config.json", *(["model.safetensors"] if whole else [])): (tmp_path / "used" / name).write_text(other)
+    model.save_lora_adapters(str(tmp_path / "used"))
+    model.save_lora_adapters(str(tmp_path / "new"))
+    assert json.loads((tmp_path / "used" / "config.json").read_text()) == (json.loads(other) if whole else CONFIG)
+    assert not (tmp_path / "new" / "config.json").exists()
+
+
 WHOLE = ("model-00001-of-00002.safetensors", "model.safetensors.index.json", "weights.npz", "tf_model.h5", "consolidated.00.pth",
          "pytorch_model-00001-of-00002.bin", "my-adapter.Q4_K_M.gguf")
 
 
 @pytest.mark.parametrize("name", WHOLE)
-@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model", "save_lora_adapters"))
 def test_a_lora_beside_a_whole_model_leaves_its_files(old, save, name):
     folder, _ = old
     files = {"config.json": '{"model_type": "qwen3"}', "generation_config.json": '{"eos_token_id": 7}', "tokenizer.model": "x", name: "x"}
@@ -198,7 +224,7 @@ def test_a_lora_beside_a_whole_model_leaves_its_files(old, save, name):
 def test_a_config_of_the_users_own_stays(old, text):
     folder, _ = old
     model, tokenizer = _load(folder)
-    for save in ("save_pretrained", "save_model"):
+    for save in ("save_pretrained", "save_model", "save_lora_adapters"):
         (folder / "config.json").write_text(text)
         SAVES[save](model, tokenizer, folder)
         assert (folder / "config.json").read_text() == text
@@ -211,7 +237,7 @@ def test_an_earlier_config_goes(old, tmp_path, kind):
     model, tokenizer = _load(folder)
     config, elsewhere = folder / "config.json", tmp_path / "elsewhere.json"
     elsewhere.write_text('{"model_type": "qwen3"}')
-    for save in ("save_pretrained", "save_model"):
+    for save in ("save_pretrained", "save_model", "save_lora_adapters"):
         if "link" in kind: config.symlink_to(elsewhere if kind == "link" else tmp_path / "gone.json")
         else: config.write_text({"cut off": '{"architectures": ["Qwen3For', "empty": ""}.get(kind, elsewhere.read_text()))
         SAVES[save](model, tokenizer, folder)

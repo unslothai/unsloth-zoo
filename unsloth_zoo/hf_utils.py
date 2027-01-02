@@ -5,15 +5,15 @@ import functools
 import os
 import tempfile
 import shutil
-import json
-import re
-import types
-from .log import logger
 try:
     import torch
 except ModuleNotFoundError as error:
     if error.name != "torch": raise
-    torch = None
+    torch = None  # Optional on Apple Silicon.
+import json
+import re
+import types
+from .log import logger
 _torch_dtype = getattr(torch, "dtype", ())
 try:
     from transformers import PreTrainedConfig
