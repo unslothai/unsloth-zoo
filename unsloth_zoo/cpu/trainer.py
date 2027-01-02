@@ -2541,6 +2541,15 @@ def _conversations_beside_trl(dataset, args, formatting_func):
     if (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
         return unchanged
     first = next(iter(dataset), {})
+    turns = first.get("messages") if field == "messages" and "input_ids" not in first else None
+    if isinstance(turns, list) and turns and isinstance(turns[0], dict):
+        # TRL trains `conversations` before these, and looks for the formatter's text in this column.
+        pair = "prompt" in first and "completion" in first
+        if formatting_func is not None and not pair and turns[0].get("role") is None and "from" in turns[0]:
+            map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
+            return dataset.map(_format_row, fn_kwargs = {"formatting_func": formatting_func, "field": field},
+                               remove_columns = list(first), **map_kwargs), None
+        return dataset.remove_columns("conversations") if "conversations" in first else dataset, formatting_func
     turn = _first_conversation_turn(first)
     if turn is None or "input_ids" in first:
         return unchanged

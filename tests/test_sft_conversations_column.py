@@ -251,9 +251,16 @@ named = dict(dataset_text_field = "conversations")
 for name in ("from-user", "from-human", "role-user", "role-human"): out["named " + name] = ids(rows[name], **named)
 out["named, streamed"], out["named beside text"] = ids(human, stream = True, **named), ids([dict(row, text = "plain") for row in human], **named)
 out["named beside messages"] = ids([dict(row, messages = row["conversations"][:1]) for row in rows["role-user"]], **named)
-out["named messages"] = ids(rows["messages"], dataset_text_field = "messages")
+chats = dict(dataset_text_field = "messages")
+out["named messages"] = ids(rows["messages"], **chats)
+for name in ("from-user", "from-human", "role-user"):
+    beside = [dict(row, conversations = other["conversations"][:1]) for row, other in zip(rows["messages"], rows[name])]
+    out["named messages beside " + name] = ids(beside, **chats)
+out["named messages beside both, streamed"] = ids([dict(row, text = "plain") for row in beside], stream = True, **chats)
 out["formatted"] += [ids(human, formatting_func = formatted, **named),
-                     ids(rows["role-user"], formatting_func = lambda row: "From " + row["conversations"][0]["content"], **named)]
+                     ids(rows["role-user"], formatting_func = lambda row: "From " + row["conversations"][0]["content"], **named),
+                     ids([{"messages": row["conversations"]} for row in human], **chats,
+                         formatting_func = lambda row: "From " + row["messages"][0]["value"])]
 out["late names"] = ids(rows["from-user"][:-1] + human[-1:], stream = True)
 out["refused"] = []
 for name in ("from", "value"):
