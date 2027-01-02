@@ -23,7 +23,7 @@ try:
     import torch
 except ModuleNotFoundError as error:
     if error.name != "torch": raise
-    torch = None  # Optional on Apple Silicon.
+    torch = None
 from .prompt_completion_boundary import _find_run, _prompt_completion_boundary
 from .sharegpt_turns import (
     _CONTENT_KEY_NAMES, _ROLE_KEY_NAMES, _SYSTEM_COLUMN_NAMES, _TOOL_ROLE_NAMES,

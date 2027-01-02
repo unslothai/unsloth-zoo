@@ -33,7 +33,7 @@ try:
     import torch
 except ModuleNotFoundError as error:
     if error.name != "torch": raise
-    torch = None  # Optional on Apple Silicon.
+    torch = None
 _no_grad = (lambda function: function) if torch is None else torch.no_grad()
 import numpy as np
 try:

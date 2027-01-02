@@ -1449,7 +1449,6 @@ def _last_checkpoint_step(output_dir):
 
 
 def _checkpoint_folder(output_dir, step):
-    """The folder of a step under its own name: a renamed or copied one can be checkpoint-000010."""
     folder = os.path.join(output_dir, f"checkpoint-{step}")
     if not os.path.isdir(folder):
         padded = re.compile(rf"checkpoint-0+{step}")
