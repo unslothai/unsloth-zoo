@@ -716,39 +716,45 @@ def _sparse_gqa_flex(query, key, value, topk_idxs, softmax_scale):
     return out.transpose(1, 2)
 
 
-def _contiguous_rows(visible):
-    """(lo, hi) per query row if each row sees one interval whose keys all share its first key; else None."""
+def _contiguous_rows(visible, allow_empty = False):
+    """(lo, hi) per query row if each row sees one interval whose keys all share its first key; else None.
+    allow_empty: a row that sees no key (left padding) becomes the empty interval [0, -1]."""
     b, s, n = visible.shape
     count = visible.sum(-1)
     lo = visible.to(torch.int8).argmax(-1)
     hi = n - 1 - visible.flip(-1).to(torch.int8).argmax(-1)
+    empty = count == 0
+    if allow_empty:
+        lo, hi = lo.masked_fill(empty, 0), hi.masked_fill(empty, -1)
     ok = (count > 0) & (count == hi - lo + 1)
     if n == s:
         # Every key in [lo, hi] must start at the same first key; equal lo rows form one run.
         seg = torch.cat([lo.new_zeros(b, 1), (lo[:, 1:] != lo[:, :-1]).long()], 1).cumsum(1)
-        ok = ok & (lo.gather(1, lo) == lo) & (seg.gather(1, lo) == seg.gather(1, hi))
+        ok = ok & (lo.gather(1, lo) == lo) & (seg.gather(1, lo) == seg.gather(1, hi.clamp_min(0)))
     else:
         ok = ok & (lo == 0)
+    if allow_empty:
+        ok = ok | empty
     if not bool(ok.all()):
         return None
     return lo, hi
 
 
-def _qsa_geometry(attention_mask, ratio):
+def _qsa_geometry(attention_mask, ratio, allow_empty = False):
     """Cached on the mask per _version; None when rows are not intervals."""
     # One shared selection per batch row: per-head masks ([b, h > 1, s, n]) cannot be represented.
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
     # Inference tensors have no version counter: never read it (or cache on them).
     use_cache = not attention_mask.is_inference()
-    key = (tuple(attention_mask.shape), attention_mask._version, ratio) if use_cache else None
+    key = (tuple(attention_mask.shape), attention_mask._version, ratio, allow_empty) if use_cache else None
     cached = getattr(attention_mask, "_unsloth_qsa_geometry", None) if use_cache else None
     if cached is not None and cached[0] == key:
         return cached[1]
     visible = attention_mask[:, 0] if attention_mask.dtype == torch.bool else attention_mask[:, 0] == 0
     seq = visible.shape[-1]
     result = None
-    bounds = _contiguous_rows(visible)
+    bounds = _contiguous_rows(visible, allow_empty = True) if allow_empty else _contiguous_rows(visible)
     if bounds is not None:
         lo, hi = bounds
         positions = torch.arange(seq, device = visible.device)
@@ -786,14 +792,15 @@ def _repair_boundary_ties(out, b, t0, scores, valid, k, q_rows, block_keys, star
 
 @torch.compiler.disable
 def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mask, apply_rotary_pos_emb,
-                      query_chunk = 2048, past_key_values = None, exact_ties = None):
-    """Returns [b, s, K] token indices, -1 padded; None (cache untouched) if the mask is not interval-shaped."""
+                      query_chunk = 2048, past_key_values = None, exact_ties = None, allow_empty_rows = False):
+    """Returns [b, s, K] token indices, -1 padded; None (cache untouched) if the mask is not interval-shaped.
+    allow_empty_rows: a row that sees no key (left padding) selects only -1 instead of refusing the mask."""
     batch, seq, _ = hidden_states.shape
     ratio, top_blocks, dim = indexer.compress_ratio, indexer.block_topk, indexer.index_head_dim
     if (not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1
             or attention_mask.shape[-1] != seq):
         return None
-    geometry = _qsa_geometry(attention_mask, ratio)
+    geometry = _qsa_geometry(attention_mask, ratio, allow_empty_rows)
     if geometry is None:
         return None
     lo, hi, row_starts, most_full = geometry
