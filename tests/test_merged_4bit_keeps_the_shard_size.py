@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team.
 
 import json
+import shutil
 
 import pytest
 
@@ -17,13 +18,13 @@ from unsloth_zoo.saving_utils import merge_and_overwrite_lora
 LIMIT = 30_000
 
 
-def _model(folder):
+def _model(folder, base_limit = "5GB"):
     config = transformers.LlamaConfig(
         vocab_size = 64, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 4,
         num_attention_heads = 4, num_key_value_heads = 4, max_position_embeddings = 64,
     )
     if not folder.exists():
-        transformers.LlamaForCausalLM(config).to(torch.bfloat16).save_pretrained(folder)
+        transformers.LlamaForCausalLM(config).to(torch.bfloat16).save_pretrained(folder, max_shard_size = base_limit)
     nf4 = transformers.BitsAndBytesConfig(
         load_in_4bit = True, bnb_4bit_quant_type = "nf4", bnb_4bit_compute_dtype = torch.bfloat16,
     )
@@ -80,3 +81,35 @@ def test_merged_4bit_keeps_the_shard_size(tmp_path, monkeypatch):
     ids = torch.arange(8)[None]
     with torch.no_grad():
         assert torch.equal(model(ids).logits, reloaded(ids).logits)
+
+
+@pytest.mark.parametrize("base_limit, limit", [("5GB", LIMIT), (100_000, None), (100_000, LIMIT)])
+def test_saving_into_the_folder_of_the_base(tmp_path, monkeypatch, base_limit, limit):
+    # A newer Unsloth moves the old files away itself: test without it.
+    plain = transformers.PreTrainedModel.save_pretrained
+    while getattr(plain, "_unsloth_replaces_the_other_layout", False): plain = plain.__wrapped__
+    monkeypatch.setattr(transformers.PreTrainedModel, "save_pretrained", plain)
+
+    def save(folder, out):
+        merge_and_overwrite_lora(
+            lambda name, **_: name, _model(folder, base_limit), None, str(out),
+            save_method = "merged_4bit", max_shard_size = limit,
+        )
+    base, want = tmp_path / "base", tmp_path / "want"
+    save(base, want)
+    same = tmp_path / "same"
+    shutil.copytree(base, same)
+    (same / "pytorch_model.bin").write_bytes(b"the user's")
+    save(same, same)
+
+    def weights(folder):
+        return {path.name for path in folder.iterdir() if path.name.startswith("model")}
+    assert weights(same) == weights(want)
+    assert (same / "pytorch_model.bin").read_bytes() == b"the user's"
+    ids = torch.arange(8)[None]
+    with torch.no_grad():
+        one, two = (
+            transformers.AutoModelForCausalLM.from_pretrained(x, device_map = {"": "cpu"})(ids).logits
+            for x in (same, want)
+        )
+    assert torch.equal(one, two)
