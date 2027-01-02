@@ -4691,6 +4691,27 @@ def _read_checkpoint_generation_config(new_model, quant_state_dict):
 pass
 
 
+def _is_packed_weight(name, quant_state_dict):
+    return f"{name}.weight_packed" in quant_state_dict or any(
+        f"{name}.weight{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")
+    )
+pass
+
+
+def _quantized_linears_outside_layers(new_model, quant_state_dict, done):
+    """Quantized Linear layers that the per-layer names do not cover (Gemma 4's model-level projections, Qwen3-VL's merger)."""
+    names = []
+    for key in quant_state_dict:
+        name, _, attr = key.rpartition(".")
+        if attr not in ("weight", "weight_packed") or name in done or name.split(".")[-1] == "lm_head": continue
+        if not _is_packed_weight(name, quant_state_dict): continue
+        try: module = new_model.get_submodule(name)
+        except AttributeError: continue
+        if isinstance(module, torch.nn.Linear): names.append(name)
+    return names
+pass
+
+
 @torch.inference_mode
 def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16, bnb_config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -4807,14 +4828,14 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     skipped_layernorms = []
     loaded_buffers = []
     nvfp4_scheme, nvfp4_layers = None, 0
-    for kk in range(layer_count):
-        for layer_name in layer_names:
-            layer_name = layer_name.format(kk = kk)
-
-            if 'language_model.model' in layer_name:
-                # vLLM uses language_model.model.layers; HF uses language_model.layers
-                layer_name = layer_name.replace('language_model.model', 'language_model')
-
+    # vLLM uses language_model.model.layers; HF uses language_model.layers
+    per_layer = [
+        layer_name.format(kk = kk).replace("language_model.model", "language_model")
+        for kk in range(layer_count) for layer_name in layer_names
+    ]
+    others = _quantized_linears_outside_layers(new_model, quant_state_dict, set(per_layer))
+    for names in (per_layer, others):
+        for layer_name in names:
             is_weight = True
             if layer_name in quant_state_dict:
                 # nn.Parameter attributes have no .weight
@@ -4982,7 +5003,9 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
             exec(f"new_model.{layer_name} = layer")
     pass
 
-    set_additional_modules(new_model, quant_state_dict, config)
+    # Setting a packed layer's tensors again would drop its quant_state.
+    packed = [name for name in per_layer if _is_packed_weight(name, quant_state_dict)]
+    set_additional_modules(new_model, quant_state_dict, config, done = packed + others)
     new_model = finalize_huggingface_model(
         new_model,
         original_meta_model,
@@ -5839,6 +5862,13 @@ def _fp8_bf16_tail_layers(config, frac):
         return []
     k = min(n, math.ceil(frac * n - 1e-9))
     return list(range(n - k, n))
+pass
+
+
+def _vllm_online_fp8_gemma4_ignore(config):
+    """Like our 4-bit checkpoints. Transformers casts pixels to the dtype of input_proj / patch_dense, so FP8 would round them to 8 bits."""
+    if not _is_gemma4_config(config): return []
+    return [r"re:.*\.per_layer_model_projection$", r"re:.*\.embedding_projection$", r"re:.*\.patch_embedder\.input_proj$", r"re:.*\.patch_dense$"]
 pass
 
 
@@ -8109,7 +8139,7 @@ def load_vllm(
         if _ep_launch_info is not None: expert_parallel_size = _ep_launch_info[2]
     # load_in_fp8 on a 16-bit repo: vLLM >= 0.12 quantizes while it loads, so the name does not say FP8.
     online_fp8 = fp8_mode is not None and not use_bitsandbytes and Version(vllm_version) >= Version("0.12.0")
-    keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
+    keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_gemma4_ignore(config), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
     requested_max_num_batched_tokens = max_num_batched_tokens
     max_num_batched_tokens, approx_max_num_seqs, \
     actual_gpu_memory_utilization, memory_left_for_kv_cache_gb = \
@@ -8618,7 +8648,7 @@ def load_vllm(
         if fp8_mode is not None and Version(vllm_version) >= Version("0.12.0"):
             if native_fp8 is not None:
                 engine_args["quantization"] = native_fp8
-                online_ignore = list(_vllm_online_fp8_moe_ignore(config) or [])
+                online_ignore = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_gemma4_ignore(config)]
                 tail_ignore = _vllm_online_fp8_bf16_tail_ignore(config)
                 if tail_ignore:
                     tail = _fp8_bf16_tail_layers(config, _fp8_bf16_tail_fraction())
