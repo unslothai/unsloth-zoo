@@ -10298,8 +10298,8 @@ class MLXCPOTrainer(MLXTrainer):
 def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_func=None):
     from .distill import chatml_row
     from .utils import (
-        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _no_chat_error,
-        _normalize_mlx_messages, _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+        _apply_mlx_text_label_masks, _keep_named_chat, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value,
+        _no_chat_error, _normalize_mlx_messages, _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
@@ -10346,6 +10346,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
             row = {field: row}
         elif not isinstance(row, collections.abc.Mapping):
             return row
+        row = _keep_named_chat(row, field)
         if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
             row = {**row, "messages": row[field]}
         _refuse_images(row)

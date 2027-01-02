@@ -5224,6 +5224,14 @@ def _row_chat(row, target=None, *, is_vlm=False):
     return turns
 
 
+def _keep_named_chat(row, field):
+    turns = row.get(field) if field in ("messages", "conversations") else None
+    if not isinstance(turns, list) or not turns or not isinstance(turns[0], dict):
+        return row
+    others = {"text", "content", "instruction", "messages", "conversations"} - {field}
+    return {name: value for name, value in row.items() if name not in others}
+
+
 def _no_chat_error(row):
     names = [name for name in ("messages", "conversations") if name in row]
     if names:
@@ -5817,6 +5825,7 @@ def render_mlx_chat_example(
     if not isinstance(item, dict):
         return None
 
+    item = _keep_named_chat(item, dataset_text_field)
     if dataset_text_field in item and item[dataset_text_field]:
         value = item[dataset_text_field]
         if isinstance(value, str):
