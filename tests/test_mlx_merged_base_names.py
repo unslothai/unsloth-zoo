@@ -290,7 +290,7 @@ def test_gpt_oss_turns_positions_as_transformers_does(tmp_path, truncate, text_o
     from mlx_lm.models import gpt_oss
     from transformers import GptOssConfig
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
-    if text_only is False:  # loads through mlx-vlm
+    if text_only is False:
         pytest.importorskip("mlx_vlm.models.gpt_oss")
 
     # The settings of openai/gpt-oss-20b, which say truncate = False.
